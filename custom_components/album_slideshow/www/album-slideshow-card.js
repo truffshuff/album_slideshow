@@ -33,7 +33,7 @@
  *                           # allows it, falling back to that button.
  */
 
-const VERSION = "1.17.0-t.1";
+const VERSION = "1.18.1-t.1";
 
 const ANIMATED_TRANSITIONS = [
   "fade",
@@ -924,7 +924,7 @@ function createAlbumSlideshowCardClass(Base) {
           width: 110%;
           height: 110%;
           object-fit: cover;
-          filter: blur(24px) brightness(0.75);
+          filter: blur(24px) brightness(var(--album-slideshow-blur-brightness, 0.75));
           opacity: 0;
           transition: opacity ${c.duration}ms ${c.easing};
           pointer-events: none;
@@ -1189,12 +1189,29 @@ function createAlbumSlideshowCardClass(Base) {
       return;
     }
     const attrs = state.attributes || {};
-    if (this._hiddenRevision !== undefined && attrs.hidden_revision !== this._hiddenRevision) {
-      this._clearDisplayedPhotos();
+    if (Number.isFinite(attrs.blur_brightness)) {
+      this.style?.setProperty("--album-slideshow-blur-brightness", String(attrs.blur_brightness / 100));
     }
-    this._hiddenRevision = attrs.hidden_revision;
+    // An unavailable camera reports no ``hidden_revision`` at all; that is
+    // not a hide, so it neither clears the photo nor resets the counter.
+    if (attrs.hidden_revision !== undefined) {
+      if (this._hiddenRevision !== undefined && attrs.hidden_revision !== this._hiddenRevision) {
+        this._clearDisplayedPhotos();
+      }
+      this._hiddenRevision = attrs.hidden_revision;
+    }
     this._refreshPhotoControls(attrs);
     this._syncVideoPaused(attrs);
+    // While the integration reloads it briefly has no frame (unavailable,
+    // then no photo yet). Keep the photo on screen until the next one is
+    // ready instead of blanking to a placeholder. Hiding a photo still
+    // clears it above, through ``hidden_revision``.
+    if (
+      this._displayedPhotoIds?.length && !attrs.empty_reason &&
+      (!attrs.entity_picture || (Array.isArray(attrs.displayed_photo_ids) && !attrs.displayed_photo_ids.length))
+    ) {
+      return;
+    }
     if (attrs.empty_reason || (Array.isArray(attrs.displayed_photo_ids) && !attrs.displayed_photo_ids.length)) {
       this._clearDisplayedPhotos();
       this._setPlaceholder(attrs.empty_reason === "all_hidden" ? "All photos hidden" : attrs.empty_reason ? "No matching photos" : "Preparing next photo...");
@@ -2154,11 +2171,13 @@ const LIVE_FIELDS = [
   "shuffle_age_bias",
   "missing_date_mode",
   "portrait_mode",
+  "pair_partner",
   "order_mode",
   "slide_interval",
   "pair_divider_px",
   "pair_divider_color",
   "pair_min_gap_percent",
+  "blur_brightness",
 ];
 
 const LIVE_SUFFIX = {
@@ -2169,11 +2188,13 @@ const LIVE_SUFFIX = {
   shuffle_age_bias: "_shuffle_age_bias",
   missing_date_mode: "_missing_date_mode",
   portrait_mode: "_portrait_mode",
+  pair_partner: "_pair_partner",
   order_mode: "_order_mode",
   slide_interval: "_interval",
   pair_divider_px: "_pair_divider_px",
   pair_divider_color: "_pair_divider_color",
   pair_min_gap_percent: "_pair_min_gap_percent",
+  blur_brightness: "_blur_brightness",
   previous_button: "_previous_button",
   next_button: "_next_button",
   refresh_button: "_refresh_button",
@@ -2187,11 +2208,13 @@ const LIVE_LABELS = {
   live_shuffle_age_bias: "Shuffle age bias (older - / newer +)",
   live_missing_date_mode: "Missing capture date",
   live_portrait_mode: "Orientation mismatch mode",
+  live_pair_partner: "Pair partner",
   live_order_mode: "Order mode",
   live_slide_interval: "Slide interval (seconds)",
   live_pair_divider_px: "Pair divider size (px)",
   live_pair_divider_color: "Pair divider color",
   live_pair_min_gap_percent: "Pair minimum gap (% of album)",
+  live_blur_brightness: "Blur brightness (%)",
 };
 
 function humanizeOption(value) {
@@ -2348,6 +2371,7 @@ function createAlbumSlideshowCardEditorClass(Base) {
       ["date_filter", s.date_filter],
       ["missing_date_mode", s.missing_date_mode],
       ["portrait_mode", s.portrait_mode],
+      ["pair_partner", s.pair_partner],
       ["order_mode", s.order_mode],
     ]) {
       if (id) {
@@ -2381,7 +2405,7 @@ function createAlbumSlideshowCardEditorClass(Base) {
         selector: {
           number: this._liveNumberConfig(s.slide_interval, {
             min: 3,
-            max: 3600,
+            max: 86400,
             step: 1,
             unit: "s",
           }),
@@ -2415,6 +2439,14 @@ function createAlbumSlideshowCardEditorClass(Base) {
             unit: "%",
           }),
         },
+      });
+    }
+    if (s.blur_brightness && this._hass?.states[this._config?.entity]?.attributes?.fill_mode === "blur") {
+      items.push({
+        name: "live_blur_brightness",
+        selector: { number: this._liveNumberConfig(s.blur_brightness, {
+          min: 0, max: 100, step: 5, mode: "slider", unit: "%",
+        }) },
       });
     }
     return items;
@@ -2908,13 +2940,13 @@ function createAlbumSlideshowCardEditorClass(Base) {
         out[`live_${f}`] = !!e && e.state === "on";
       }
     }
-    for (const f of ["date_filter", "missing_date_mode", "portrait_mode", "order_mode"]) {
+    for (const f of ["date_filter", "missing_date_mode", "portrait_mode", "pair_partner", "order_mode"]) {
       if (s[f]) {
         const e = st(s[f]);
         out[`live_${f}`] = e ? e.state : "";
       }
     }
-    for (const f of ["slide_interval", "pair_divider_px", "pair_min_gap_percent", "custom_lookback_days", "shuffle_age_bias"]) {
+    for (const f of ["slide_interval", "pair_divider_px", "pair_min_gap_percent", "blur_brightness", "custom_lookback_days", "shuffle_age_bias"]) {
       if (s[f]) {
         const e = st(s[f]);
         out[`live_${f}`] = e ? Number(e.state) : null;
@@ -3183,6 +3215,7 @@ function createAlbumSlideshowCardEditorClass(Base) {
       field === "date_filter" ||
       field === "missing_date_mode" ||
       field === "portrait_mode" ||
+      field === "pair_partner" ||
       field === "order_mode"
     ) {
       hass.callService("select", "select_option", {
@@ -3194,7 +3227,8 @@ function createAlbumSlideshowCardEditorClass(Base) {
       field === "custom_lookback_days" ||
       field === "shuffle_age_bias" ||
       field === "pair_divider_px" ||
-      field === "pair_min_gap_percent"
+      field === "pair_min_gap_percent" ||
+      field === "blur_brightness"
     ) {
       hass.callService("number", "set_value", {
         entity_id: id,

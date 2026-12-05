@@ -575,6 +575,50 @@ test("a replacement frame clears the preparing placeholder after hiding", () => 
   assert.equal(JSON.stringify(card._displayedPhotoIds), '["replacement-photo"]');
 });
 
+test("the photo on screen stays while the slideshow reloads", () => {
+  const requests = [];
+  const elements = new Map();
+  const makeElement = () => ({
+    src: "",
+    classList: { add() {}, remove() {} },
+    removeAttribute(name) { if (name === "src") this.src = ""; },
+    replaceChildren() {},
+    appendChild(element) { elements.set(element.id, element); },
+    remove() { elements.delete(this.id); },
+  });
+  for (const id of ["a", "b", "blur-a", "blur-b", "captions", "stage"]) {
+    elements.set(id, makeElement());
+  }
+  context.document = { createElement: makeElement };
+  context.Image = class { constructor() { requests.push(this); } };
+  const card = Object.create(Card.prototype);
+  card._config = { entity: "camera.test", fit: "contain", transition: "none" };
+  card.shadowRoot = { getElementById: id => elements.get(id) };
+  card._hiddenRevision = 0;
+  card._loadGeneration = 0;
+  card._lastFrameId = 40;
+  card._lastEntityPicture = "/camera.jpg?frame=40";
+  card._displayedPhotoIds = ["on-screen"];
+  card._showing = "a";
+  card._holdSwapsUntil = 0;
+  elements.get("a").src = card._lastEntityPicture;
+  const state = { attributes: {} };
+  card._hass = { states: { "camera.test": state } };
+  // Unavailable while the integration reloads, then a moment with no frame yet.
+  card._maybeSwap();
+  state.attributes = { frame_id: 0, hidden_revision: 0, displayed_photo_ids: [], entity_picture: "/camera.jpg?frame=0" };
+  card._maybeSwap();
+  assert.equal(elements.has("placeholder"), false);
+  assert.equal(elements.get("a").src, "/camera.jpg?frame=40");
+  assert.equal(requests.length, 0);
+  state.attributes = { frame_id: 1, hidden_revision: 0, displayed_photo_ids: ["next"], entity_picture: "/camera.jpg?frame=1" };
+  card._maybeSwap();
+  assert.equal(requests.length, 1);
+  requests[0].onload();
+  assert.equal(elements.get(card._showing).src, "/camera.jpg?frame=1");
+  assert.equal(JSON.stringify(card._displayedPhotoIds), '["next"]');
+});
+
 test("old image requests cannot reveal a frame after exclusion invalidation", () => {
   const requests = [];
   context.Image = class { constructor() { requests.push(this); } };
@@ -2061,6 +2105,109 @@ test("the editor offers Pause when not viewed beside Pause and drives its switch
   assert.equal(JSON.stringify(calls), JSON.stringify([
     ["switch", "turn_off", { entity_id: "switch.pause_when_not_viewed" }],
   ]));
+});
+
+test("the editor offers Pair partner beside Orientation mismatch mode and drives its select", async () => {
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor._config = { entity: "camera.album" };
+  editor._hass = {
+    entities: { "camera.album": { device_id: "device" } },
+    callWS: async () => [
+      { device_id: "device", unique_id: "entry_portrait_mode", entity_id: "select.orientation" },
+      { device_id: "device", unique_id: "entry_pair_partner", entity_id: "select.partner" },
+    ],
+    states: {
+      "select.orientation": { state: "pair", attributes: { options: ["pair", "single", "avoid"] } },
+      "select.partner": { state: "same_day_other_years", attributes: { options: ["default", "same_day_other_years"] } },
+    },
+  };
+  await editor._loadSiblings();
+  assert.equal(editor._siblings.pair_partner, "select.partner");
+  const fields = editor._liveSchema();
+  const names = fields.map(field => field.name);
+  assert.equal(names[names.indexOf("live_portrait_mode") + 1], "live_pair_partner");
+  assert.equal(
+    JSON.stringify(fields.find(field => field.name === "live_pair_partner").selector.select.options),
+    JSON.stringify([
+      { value: "default", label: "Default" },
+      { value: "same_day_other_years", label: "Same Day Other Years" },
+    ]),
+  );
+  assert.equal(editor._liveDataFromStates().live_pair_partner, "same_day_other_years");
+  editor._liveData = editor._liveDataFromStates();
+  const calls = [];
+  editor._hass.callService = (...args) => calls.push(args);
+  editor.dispatchEvent = () => { throw new Error("Live setting leaked into card YAML"); };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._liveData, live_pair_partner: "default" } } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["select", "select_option", { entity_id: "select.partner", option: "default" }],
+  ]));
+});
+
+test("the editor offers Blur brightness while the camera blurs and drives its number", async () => {
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor._config = { entity: "camera.album" };
+  editor._hass = {
+    entities: { "camera.album": { device_id: "device" } },
+    callWS: async () => [
+      { device_id: "device", unique_id: "entry_blur_brightness", entity_id: "number.blur" },
+    ],
+    states: {
+      "camera.album": { state: "idle", attributes: { fill_mode: "blur" } },
+      "number.blur": { state: "60", attributes: { min: 0, max: 100, step: 5 } },
+    },
+  };
+  await editor._loadSiblings();
+  assert.equal(editor._siblings.blur_brightness, "number.blur");
+  assert.ok(editor._liveSchema().some(field => field.name === "live_blur_brightness"));
+  assert.equal(editor._liveDataFromStates().live_blur_brightness, 60);
+  editor._liveData = editor._liveDataFromStates();
+  const calls = [];
+  editor._hass.callService = (...args) => calls.push(args);
+  editor.dispatchEvent = () => { throw new Error("Live setting leaked into card YAML"); };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._liveData, live_blur_brightness: 40 } } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["number", "set_value", { entity_id: "number.blur", value: 40 }],
+  ]));
+  editor._hass.states["camera.album"].attributes.fill_mode = "cover";
+  assert.ok(!editor._liveSchema().some(field => field.name === "live_blur_brightness"));
+});
+
+test("the blurred backdrop follows the camera's blur brightness", () => {
+  const elements = new Map();
+  const makeElement = () => ({
+    src: "",
+    classList: { add() {}, remove() {} },
+    removeAttribute(name) { if (name === "src") this.src = ""; },
+    replaceChildren() {},
+    appendChild(element) { elements.set(element.id, element); },
+    remove() { elements.delete(this.id); },
+  });
+  for (const id of ["a", "b", "blur-a", "blur-b", "captions", "stage"]) {
+    elements.set(id, makeElement());
+  }
+  context.document = { createElement: makeElement };
+  context.Image = class {};
+  const properties = {};
+  const card = Object.create(Card.prototype);
+  card.style = { setProperty: (name, value) => { properties[name] = value; } };
+  card._config = { entity: "camera.test", fit: "auto", transition: "none" };
+  card.shadowRoot = { getElementById: id => elements.get(id) };
+  card._hiddenRevision = 0;
+  card._loadGeneration = 0;
+  card._lastFrameId = 40;
+  card._lastEntityPicture = "/camera.jpg?frame=40";
+  card._displayedPhotoIds = ["on-screen"];
+  card._showing = "a";
+  card._holdSwapsUntil = 0;
+  card._hass = { states: { "camera.test": { attributes: {
+    frame_id: 40, hidden_revision: 0, displayed_photo_ids: ["on-screen"],
+    entity_picture: "/camera.jpg?frame=40", fill_mode: "blur", blur_brightness: 60,
+  } } } };
+  card._maybeSwap();
+  assert.equal(properties["--album-slideshow-blur-brightness"], "0.6");
 });
 
 test("the video sound button takes a corner without a caption or the toolbar", () => {

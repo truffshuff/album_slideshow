@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -33,6 +34,8 @@ from .const import (
     CONF_REVERSE_GEOCODE,
     CONF_HIDE_HOME_COUNTRY,
     DEFAULT_HIDE_HOME_COUNTRY,
+    CONF_OSM_PLACE_NAMES,
+    DEFAULT_OSM_PLACE_NAMES,
     CONF_IMMICH_URL,
     CONF_IMMICH_API_KEY,
     CONF_IMMICH_SELECTION_TYPE,
@@ -172,6 +175,17 @@ def _describe_error(err: BaseException) -> str:
     status = getattr(err, "status", None)
     detail = str(err) or type(err).__name__
     return f"HTTP {status}: {detail}" if status else f"{type(err).__name__}: {detail}"
+
+
+def _synology_address_error(url: str) -> str | None:
+    """Flag addresses that can never reach the DSM API, before trying to log in."""
+    host = urlparse(url if "://" in url else f"//{url}").hostname or ""
+    # The QuickConnect portal, or a bare QuickConnect ID, only works in a browser.
+    if host in ("quickconnect.to", "quickconnect.cn") or not ("." in url or ":" in url):
+        return "synology_quickconnect"
+    if not url.lower().startswith(("http://", "https://")):
+        return "synology_url_scheme"
+    return None
 
 
 def _redact_token(token: str | None) -> str:
@@ -951,22 +965,26 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             from . import synology as syn_api
 
-            client = syn_api.SynologyClient(
-                self.hass,
-                url,
-                username=username,
-                password=password,
-                space=space,
-            )
-            try:
-                await client.async_login(otp_code=otp or None)
-            except syn_api.SynologyOtpRequired:
-                errors["otp_code"] = "synology_otp_required"
-            except Exception as err:  # noqa: BLE001 - any failure means bad URL/creds
-                _LOGGER.warning(
-                    "Synology login failed for %s: %s", url, _describe_error(err)
+            address_error = _synology_address_error(url)
+            if address_error:
+                errors["base"] = address_error
+            else:
+                client = syn_api.SynologyClient(
+                    self.hass,
+                    url,
+                    username=username,
+                    password=password,
+                    space=space,
                 )
-                errors["base"] = "synology_cannot_connect"
+                try:
+                    await client.async_login(otp_code=otp or None)
+                except syn_api.SynologyOtpRequired:
+                    errors["otp_code"] = "synology_otp_required"
+                except Exception as err:  # noqa: BLE001 - any failure means bad URL/creds
+                    _LOGGER.warning(
+                        "Synology login failed for %s: %s", url, _describe_error(err)
+                    )
+                    errors["base"] = "synology_cannot_connect"
 
             if not errors:
                 # Login worked, so the URL and credentials are fine. Albums and
@@ -1782,8 +1800,23 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
                 }
                 if not new_data[CONF_IMMICH_FILTER]:
                     new_data.pop(CONF_IMMICH_FILTER)
+                osm_names = bool(user_input.get(
+                    CONF_OSM_PLACE_NAMES,
+                    entry.options.get(CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES),
+                ))
+                geocode = bool(user_input.get(
+                    CONF_REVERSE_GEOCODE,
+                    entry.options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE),
+                ))
+                # When OpenStreetMap names stop replacing Immich's, re-read
+                # every photo so Immich's own names come back; the cache
+                # holds only ours.
+                osm_names_dropped = not (osm_names and geocode) and bool(
+                    entry.options.get(CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES)
+                    and entry.options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE)
+                )
                 try:
-                    if _immich_source_changed(entry.data, new_data):
+                    if osm_names_dropped or _immich_source_changed(entry.data, new_data):
                         await _async_clear_item_cache(self.hass, entry.entry_id)
                 except Exception as err:
                     _LOGGER.warning(
@@ -1794,14 +1827,12 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
                 else:
                     options = {
                         **entry.options,
-                        CONF_REVERSE_GEOCODE: user_input.get(
-                            CONF_REVERSE_GEOCODE,
-                            entry.options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE),
-                        ),
+                        CONF_REVERSE_GEOCODE: geocode,
                         CONF_HIDE_HOME_COUNTRY: user_input.get(
                             CONF_HIDE_HOME_COUNTRY,
                             entry.options.get(CONF_HIDE_HOME_COUNTRY, DEFAULT_HIDE_HOME_COUNTRY),
                         ),
+                        CONF_OSM_PLACE_NAMES: osm_names,
                     }
                     self.hass.config_entries.async_update_entry(
                         entry, data=new_data, title=fields[CONF_ALBUM_NAME], options=options
@@ -1831,6 +1862,9 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
             ))): bool,
             vol.Required(CONF_HIDE_HOME_COUNTRY, default=bool(entry.options.get(
                 CONF_HIDE_HOME_COUNTRY, DEFAULT_HIDE_HOME_COUNTRY,
+            ))): bool,
+            vol.Required(CONF_OSM_PLACE_NAMES, default=bool(entry.options.get(
+                CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES,
             ))): bool,
         })
         return self.async_show_form(

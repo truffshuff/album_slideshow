@@ -12,9 +12,11 @@ from pathlib import Path
 import re
 import time
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 import async_timeout
+from yarl import URL
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -37,6 +39,8 @@ from .const import (
     CONF_REVERSE_GEOCODE,
     CONF_HIDE_HOME_COUNTRY,
     DEFAULT_HIDE_HOME_COUNTRY,
+    CONF_OSM_PLACE_NAMES,
+    DEFAULT_OSM_PLACE_NAMES,
     CONF_IMMICH_URL,
     CONF_IMMICH_API_KEY,
     CONF_IMMICH_SELECTION_TYPE,
@@ -215,6 +219,7 @@ _VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".3gp", ".mts", 
 # exhaust memory.
 _MEDIA_SOURCE_MAX_ITEMS = 5000
 _MEDIA_SOURCE_MAX_DEPTH = 8
+_MEDIA_LINK_LIFETIME = timedelta(minutes=5)
 
 # System/metadata folders and files that some sources (notably Synology)
 # expose but which are never user photos.
@@ -276,6 +281,14 @@ def _normalize_resolved_url(url: str, base_url: str) -> str:
     if url.startswith("/") and base_url:
         return f"{base_url.rstrip('/')}{url}"
     return url
+
+
+def _without_auth_sig(url: str) -> str:
+    """Drop an ``authSig`` saved by older versions; links are signed per download."""
+    if "authSig=" not in url:
+        return url
+    parsed = URL(url)
+    return str(parsed.with_query([(k, v) for k, v in parsed.query.items() if k != "authSig"]))
 
 _SKIP_DIR_PREFIXES = (".", "@", "#")
 
@@ -1277,6 +1290,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
         # every refresh so a stalled run from a previous interval never
         # accumulates.
         self._enrichment_task: asyncio.Task | None = None
+        self._startup_refresh_task: asyncio.Task | None = None
         # Progress data exposed to the diagnostic sensor. ``phase`` is
         # ``None``/``"exif"``/``"geocoding"``/``"done"``.
         self._enrich_progress: dict[str, Any] = {
@@ -1401,6 +1415,66 @@ class AlbumCoordinator(DataUpdateCoordinator):
 
         return data
 
+    async def async_prepare_startup(self) -> bool:
+        """Check Google albums and expose cached photos before scraping them."""
+        if self.provider != PROVIDER_GOOGLE_SHARED:
+            return False
+
+        from . import google_scraper
+
+        if not self.album_urls:
+            return False
+
+        session = async_get_clientsession(self.hass)
+        checks = await asyncio.gather(
+            *(google_scraper.fetch_metadata_keys(session, url) for url in self.album_urls),
+            return_exceptions=True,
+        )
+        available = [
+            url for url, result in zip(self.album_urls, checks)
+            if not isinstance(result, BaseException)
+        ]
+        for index, result in enumerate(checks, start=1):
+            if isinstance(result, BaseException):
+                _LOGGER.warning(
+                    "Google shared album %d of %d is not reachable (%s)",
+                    index, len(checks), result,
+                )
+        if not available:
+            raise UpdateFailed("None of the Google shared albums are reachable")
+
+        cached = await self._load_cached_items()
+        cached = cached or {"title": self.entry.title, "items": []}
+        primary = self.album_urls[0]
+        cached_items = cached.get("items") or []
+        cached["items"] = [
+            item for item in cached_items
+            if (item.source_album_url or primary) in available
+        ]
+        cached["title"] = cached.get("title") or self.entry.title
+        self.async_set_updated_data(cached)
+        return True
+
+    def async_startup_refresh(self) -> None:
+        """Refresh Google albums after cached entities are ready."""
+        self._startup_refresh_task = self.hass.async_create_background_task(
+            self.async_refresh(),
+            name=f"album_slideshow_startup_refresh_{self.entry.entry_id}",
+        )
+
+    async def async_cancel_startup_refresh(self) -> None:
+        task = self._startup_refresh_task
+        if task is None or task.done():
+            self._startup_refresh_task = None
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - unloading must continue
+            pass
+        finally:
+            self._startup_refresh_task = None
+
     async def _cancel_enrichment(self) -> None:
         """Cancel and reap any in-flight background enrichment task."""
         task = self._enrichment_task
@@ -1458,6 +1532,14 @@ class AlbumCoordinator(DataUpdateCoordinator):
         return bool(options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE))
 
     @property
+    def _osm_replaces_service_places(self) -> bool:
+        """True when OpenStreetMap names replace the photo service's own."""
+        options = getattr(getattr(self, "entry", None), "options", None) or {}
+        return self.reverse_geocode_enabled and bool(
+            options.get(CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES)
+        )
+
+    @property
     def _hidden_home_country(self) -> str | None:
         """Country code to leave out of place labels, if the user asked for that."""
         options = getattr(getattr(self, "entry", None), "options", None) or {}
@@ -1469,7 +1551,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
         """True for items with GPS whose place isn't cached yet."""
         if item.latitude is None or item.longitude is None:
             return False
-        if item.location and not item.location_geocoded:
+        if item.location and not item.location_geocoded and not self._osm_replaces_service_places:
             return False  # The provider's own label.
         return _geocode_cache_key(item.latitude, item.longitude) not in self._geocode_cache
 
@@ -1480,23 +1562,28 @@ class AlbumCoordinator(DataUpdateCoordinator):
         stay visible until a new lookup replaces them.
         """
         home = self._hidden_home_country
+        replace = self._osm_replaces_service_places
         changed = 0
         for item in items:
             if item.latitude is None or item.longitude is None:
                 continue
             key = _geocode_cache_key(item.latitude, item.longitude)
             legacy = self._geocode_legacy.get(key)
-            if item.location and not item.location_geocoded:
+            service_label = bool(item.location) and not item.location_geocoded
+            if service_label and not replace:
                 if item.location != legacy:
                     continue
                 item.location_geocoded = True
+                service_label = False
             place = self._geocode_cache.get(key)
             if place is None:
-                if legacy and not item.location:
+                if legacy and (service_label or not item.location):
                     item.location, item.location_geocoded = legacy, True
                     changed += 1
                 continue
             label = _format_place(place, home)
+            if label is None and service_label:
+                continue
             if label != item.location or not item.location_geocoded:
                 item.location, item.location_geocoded = label, True
                 changed += 1
@@ -1579,12 +1666,13 @@ class AlbumCoordinator(DataUpdateCoordinator):
             return None
 
         items: list[MediaItem] = []
+        media_source = getattr(self, "provider", None) == PROVIDER_MEDIA_SOURCE
         for raw in raw_items:
             if not isinstance(raw, dict) or not raw.get("url"):
                 continue
             try:
                 items.append(MediaItem(
-                    url=raw["url"],
+                    url=_without_auth_sig(raw["url"]) if media_source else raw["url"],
                     width=raw.get("width"),
                     height=raw.get("height"),
                     mime_type=raw.get("mime_type"),
@@ -1771,12 +1859,11 @@ class AlbumCoordinator(DataUpdateCoordinator):
             if resolved is None:
                 continue
             raw = resolved[0]
-            # ``async_resolve_media`` returns an UNSIGNED ``/media/...`` path
-            # when called directly (the frontend's websocket handler is what
-            # normally signs it). Fetching an unsigned local-media path
-            # server-side gets a 401, so sign it ourselves before use.
+            # Stored unsigned and signed before each download (see
+            # ``media_link_signature``): Home Assistant's signing key changes
+            # on every restart, so a saved signature stops working.
             if isinstance(raw, str) and raw.startswith("/"):
-                raw = self._sign_media_path(raw)
+                raw = quote(raw)
             url = _normalize_resolved_url(raw, base_url)
             if not url:
                 continue
@@ -1799,28 +1886,32 @@ class AlbumCoordinator(DataUpdateCoordinator):
             "items": items,
         }
 
+    def media_link_signature(self, url: str) -> str | None:
+        """Return a fresh ``authSig`` for one of Home Assistant's own media links."""
+        if getattr(self, "provider", None) != PROVIDER_MEDIA_SOURCE:
+            return None
+        base = self._internal_base_url().rstrip("/")
+        if not base or not url.startswith(f"{base}/"):
+            return None
+        return URL(self._sign_media_path(url[len(base):])).query.get("authSig")
+
     def _sign_media_path(self, path: str) -> str:
-        """Sign a relative ``/media/...`` path so it can be fetched server-side.
+        """Sign a quoted ``/media/...`` path so it can be fetched server-side.
 
         Mirrors what Home Assistant's ``media_source/resolve_media`` websocket
-        handler does: quote the path and append an ``authSig`` signature. Uses
-        the content user so signing works from a background task with no
-        request context (the same mechanism that lets Cast devices fetch local
-        media). Signs for a window comfortably longer than the album refresh
-        interval; every refresh re-signs, so URLs stay fresh.
+        handler does: append an ``authSig`` signature. Uses the content user
+        so signing works from a background task with no request context (the
+        same mechanism that lets Cast devices fetch local media). The download
+        follows right away, so the signature only needs to live briefly.
         """
-        from urllib.parse import quote
-
         try:
             from homeassistant.components.http.auth import async_sign_path
         except Exception:  # pragma: no cover - http always present
             return path
 
-        quoted = quote(path)
-        expiration = timedelta(hours=max(48, int(self.store.refresh_hours) * 2 + 1))
         for kwargs in ({"use_content_user": True}, {}):
             try:
-                return async_sign_path(self.hass, quoted, expiration, **kwargs)
+                return async_sign_path(self.hass, path, _MEDIA_LINK_LIFETIME, **kwargs)
             except TypeError:
                 # Older/newer signature without ``use_content_user``.
                 continue
@@ -2853,7 +2944,9 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 if "latitude" in info and "longitude" in info:
                     item.latitude = info["latitude"]
                     item.longitude = info["longitude"]
-                if "location" in info:
+                if "location" in info and not (
+                    item.location_geocoded and self._osm_replaces_service_places
+                ):
                     item.location = info["location"]
                     item.location_geocoded = False
                 if "description" in info:
@@ -3187,6 +3280,8 @@ class AlbumCoordinator(DataUpdateCoordinator):
                     self._geocode_cache[key] = place
                     label = _format_place(place, home)
                     for item in group:
+                        if label is None and item.location and not item.location_geocoded:
+                            continue  # Keep the service's name over none.
                         item.location, item.location_geocoded = label, True
                     unsaved += 1
 
@@ -3194,8 +3289,8 @@ class AlbumCoordinator(DataUpdateCoordinator):
 
                 if unsaved >= _GEOCODE_BATCH_SAVE:
                     unsaved = 0
+                    # The place cache relabels photos, so save the full list only at the end.
                     await self._save_geocode_cache()
-                    await self._save_cached_items(data)
                     self.async_set_updated_data(data)
         finally:
             if unsaved:

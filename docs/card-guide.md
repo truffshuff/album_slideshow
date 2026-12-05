@@ -16,8 +16,8 @@ transition entirely in the browser. The server renders one still per slide
 change; the card handles transitions in CSS.
 
 The card is registered automatically when the integration loads; you do **not**
-need to add it as a HACS frontend repository or configure a Lovelace resource
-manually. After installing or upgrading, hard-refresh the dashboard once
+need to install a separate card from the Marketplace or HACS, or add a dashboard
+resource manually. After installing or upgrading, hard-refresh the dashboard once
 (Ctrl+Shift+R) so the browser picks up the script.
 
 A visual editor is available: pick **Album Slideshow** from the card picker
@@ -264,6 +264,10 @@ Full-screen or kiosk display and automatic screensaver activation are provided
 by your dashboard, browser, or device configuration, not by the card. The card
 supplies the slideshow and captions; it does not turn screensaver mode on.
 
+To fill the screen edge to edge, set the camera's **Aspect ratio** to your
+screen's shape and the card's `aspect_ratio` to the same value, for example
+5:3 and `5/3` for a 2000x1200 tablet.
+
 ### Weather Captions
 
 Select **Weather** in a caption's **Content > Add** picker, then choose the required
@@ -325,10 +329,12 @@ under the slideshow's **Configure > Photo metadata and privacy**, then select
 GPS reading alone supplies coordinates as attributes, not a place-name caption.
 Both location options are off by default and independent of camera metadata.
 
-The card editor also exposes **Custom lookback days** and **Shuffle age bias**
-under Slideshow settings when the corresponding modes are selected. These are
-integration controls, not card YAML settings. See the
-[lookback and shuffle reference](reference.md#custom-lookback-and-age-bias).
+The card editor also exposes **Custom lookback days**, **Shuffle age bias**,
+and **Blur brightness** under Slideshow settings when the corresponding modes
+are selected (a custom date filter, random order, and the Blur fill mode).
+These are integration controls, not card YAML settings. See the
+[lookback and shuffle reference](reference.md#custom-lookback-and-age-bias)
+and the [fill modes](reference.md#fill-modes).
 
 See the [rendering reference](reference.md#rendering-options) for fill modes,
 orientation pairing, aspect ratios, and transparent dividers.
