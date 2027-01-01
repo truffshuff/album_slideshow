@@ -33,7 +33,7 @@
  *                           # allows it, falling back to that button.
  */
 
-const VERSION = "1.20.2-t.1";
+const VERSION = "1.20.2-t.2";
 
 const ANIMATED_TRANSITIONS = [
   "fade",
@@ -2999,7 +2999,8 @@ function createAlbumSlideshowCardEditorClass(Base) {
         },
       });
     }
-    if (s.blur_brightness && this._hass?.states[this._config?.entity]?.attributes?.fill_mode === "blur") {
+    const camera = this._hass?.states[this._config?.entity]?.attributes;
+    if (s.blur_brightness && (camera?.fill_mode === "blur" || camera?.video_fill_mode === "blur")) {
       items.push({
         name: "live_blur_brightness",
         selector: { number: this._liveNumberConfig(s.blur_brightness, {

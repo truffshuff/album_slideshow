@@ -2218,7 +2218,10 @@ test("the editor offers Blur brightness while the camera blurs and drives its nu
   assert.equal(JSON.stringify(calls), JSON.stringify([
     ["number", "set_value", { entity_id: "number.blur", value: 40 }],
   ]));
-  editor._hass.states["camera.album"].attributes.fill_mode = "cover";
+  const attributes = editor._hass.states["camera.album"].attributes;
+  Object.assign(attributes, { fill_mode: "cover", video_fill_mode: "blur" });
+  assert.ok(editor._liveSchema().some(field => field.name === "live_blur_brightness"));
+  attributes.video_fill_mode = "cover";
   assert.ok(!editor._liveSchema().some(field => field.name === "live_blur_brightness"));
 });
 
