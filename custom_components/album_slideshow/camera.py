@@ -45,6 +45,7 @@ from . import image_processing as ip
 from . import playlist
 from . import video
 from .coordinator import AlbumCoordinator, MediaItem
+from .google_scraper import sized_photo_url
 from .store import SlideshowStore
 from .viewers import async_get_tracker
 
@@ -297,15 +298,22 @@ class _DownloadCache:
         self._cache: "OrderedDict[str, bytes]" = OrderedDict()
         self._total_bytes: int = 0
         self._max_bytes: int = max(max_bytes, 1)
+        self.hits = 0
+        self.misses = 0
 
     @property
     def total_bytes(self) -> int:
         return self._total_bytes
 
+    def __len__(self) -> int:
+        return len(self._cache)
+
     def get(self, url: str) -> bytes | None:
         data = self._cache.get(url)
         if data is None:
+            self.misses += 1
             return None
+        self.hits += 1
         self._cache.move_to_end(url)
         return data
 
@@ -719,6 +727,22 @@ class AlbumSlideshowCamera(Camera):
     @property
     def cache_usage_mb(self) -> float:
         return round(self._download_cache.total_bytes / (1024 * 1024), 1)
+
+    @property
+    def cache_stats(self) -> dict[str, int | None]:
+        """How well the image cache fits the photos being shown."""
+        cache = self._download_cache
+        cached = len(cache)
+        photos = len(self._effective_items())
+        lookups = cache.hits + cache.misses
+        return {
+            "cached_photos": cached,
+            "total_photos": photos,
+            "estimated_full_size_mb": (
+                math.ceil(cache.total_bytes / cached * photos / _MB) if cached else None
+            ),
+            "hit_rate_percent": round(100 * cache.hits / lookups) if lookups else None,
+        }
 
     def _effective_items(self) -> list[MediaItem]:
         """Return the playlist after applying the date filter and order mode.
@@ -1741,9 +1765,12 @@ class AlbumSlideshowCamera(Camera):
                 self._index = (self._index + 1) % count
             return
 
-        bias = getattr(self.store, "shuffle_age_bias", DEFAULT_SHUFFLE_AGE_BIAS)
-        self._index = self._next_age_weighted_index(items, bias) if bias else self._next_random_index(count, items)
+        self._index = self._draw_random_index(count, items)
         self._remember_recent(items[self._index].url, count)
+
+    def _draw_random_index(self, count: int, items: list) -> int:
+        bias = getattr(self.store, "shuffle_age_bias", DEFAULT_SHUFFLE_AGE_BIAS)
+        return self._next_age_weighted_index(items, bias) if bias else self._next_random_index(count, items)
 
     def _remember_recent(self, url: str, count: int) -> None:
         self._recent_urls.append(url)
@@ -1799,13 +1826,17 @@ class AlbumSlideshowCamera(Camera):
         self._remember_recent(url, count)
 
     def _peek_advance(self, count: int, items: list) -> None:
-        """Advance _index without committing to random-order bookkeeping.
+        """Move the orientation-avoid search to its next candidate.
 
-        Used by the orientation-avoid search so that rejected candidates
-        don't burn through the random cycle and cause premature repeats.
+        Random order draws the next photo of the shuffle, so each photo still
+        comes up once per cycle. A candidate is only remembered as recently
+        shown once it is used.
         """
         if count <= 0:
             self._index = 0
+            return
+        if self.store.order_mode == ORDER_RANDOM:
+            self._index = self._draw_random_index(count, items)
             return
         self._index = (self._index + 1) % count
 
@@ -1862,7 +1893,7 @@ class AlbumSlideshowCamera(Camera):
             return await self._compose_skip_mismatch(items, width, height, fill_mode, is_portrait_canvas)
 
         await self._ensure_enriched(cur)
-        cur_bytes = await self._fetch_bytes(cur.url)
+        cur_bytes = await self._fetch_bytes(sized_photo_url(cur.url, cur.width, cur.height, (width, height)))
         if not cur_bytes:
             raise RuntimeError(f"Failed to fetch image: {cur.url}")
 
@@ -1952,14 +1983,16 @@ class AlbumSlideshowCamera(Camera):
     ) -> tuple[Image.Image | None, dict | None]:
         """Skip-mismatch variant of ``_compose_for_index``.
 
-        Walks forward (peek-advancing for non-matches) until it finds an
-        image whose orientation matches the canvas, then composes it.
+        Moves to the next candidate (see ``_peek_advance``) until it finds an
+        image whose orientation matches the canvas, then composes it. The
+        index stays on that photo, so the slide's details describe it.
         """
         count = len(items)
         if count <= 0:
             return None, None
 
         start = self._index
+        remember = self.store.order_mode == ORDER_RANDOM
 
         for _ in range(min(count, _SKIP_SEARCH_LIMIT)):
             cur = items[self._index]
@@ -1969,11 +2002,11 @@ class AlbumSlideshowCamera(Camera):
                 if meta_portrait != is_portrait_canvas:
                     self._peek_advance(count, items)
                     continue
-                if self._index != start:
-                    self._do_advance(count, items)
+                if remember and self._index != start:
+                    self._remember_recent(cur.url, count)
                 return await self._compose_single(cur, width, height, fill_mode)
 
-            b = await self._fetch_bytes(cur.url)
+            b = await self._fetch_bytes(sized_photo_url(cur.url, cur.width, cur.height, (width, height)))
             if not b:
                 self._peek_advance(count, items)
                 continue
@@ -1982,8 +2015,8 @@ class AlbumSlideshowCamera(Camera):
                 if ip.is_portrait_item(cur, img) != is_portrait_canvas:
                     self._peek_advance(count, items)
                     continue
-                if self._index != start:
-                    self._do_advance(count, items)
+                if remember and self._index != start:
+                    self._remember_recent(cur.url, count)
                 await self._ensure_enriched(cur)
                 composed = await self._async_image_job(
                     ip.render_image, img, self._slide_fill_mode(cur, fill_mode),
@@ -2008,7 +2041,7 @@ class AlbumSlideshowCamera(Camera):
         fill_mode: str,
     ) -> tuple[Image.Image | None, dict | None]:
         await self._ensure_enriched(item)
-        b = await self._fetch_bytes(item.url)
+        b = await self._fetch_bytes(sized_photo_url(item.url, item.width, item.height, (width, height)))
         if not b:
             return None, None
         img = await self._async_image_job(ip.open_image, b, (width, height))
@@ -2275,7 +2308,7 @@ class AlbumSlideshowCamera(Camera):
             if downloads_only:
                 tries += 1
             tried.add(idx)
-            b = await self._fetch_bytes(it.url)
+            b = await self._fetch_bytes(sized_photo_url(it.url, it.width, it.height, (width, height)))
             if not b:
                 continue
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import urlparse
 
@@ -13,8 +14,9 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
 # Sentinel values for the "Select all" options in the multi-selects.
-_ALL_PEOPLE = "__all_people__"
-_ALL_ALBUMS = "__all_albums__"
+_ALL_PEOPLE = "all_people"
+_ALL_PETS = "all_pets"
+_ALL_ALBUMS = "all_albums"
 
 from .google_albums import album_url_data, album_urls_from_data, parse_album_urls
 from .const import (
@@ -154,18 +156,59 @@ def _normalize_local_path(hass, path: str) -> str:
 
 
 ALBUM_URL_RE = re.compile(r"^https?://photos\.app\.goo\.gl/[^/]+/?$")
+# A shared-album link inside a pasted word, with or without https://.
+_ALBUM_LINK_RE = re.compile(
+    r"(?:https?://)?(?:photos\.app\.goo\.gl/(?P<short>[A-Za-z0-9_-]+)"
+    r"|photos\.google\.com/(?:u/\d+/)?share/(?P<album>[A-Za-z0-9_-]+)\?key=(?P<key>[A-Za-z0-9_-]+))",
+    re.IGNORECASE,
+)
+
+def _choice(translation_key: str, options: list[str]) -> Any:
+    """A dropdown whose labels come from ``selector`` in the translations."""
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=options,
+            mode=selector.SelectSelectorMode.DROPDOWN,
+            translation_key=translation_key,
+        )
+    )
+
 
 def _album_urls_selector() -> Any:
     """One text field per shared-album link, with an Add button for more."""
     return selector.TextSelector(selector.TextSelectorConfig(multiple=True))
 
 
+def _album_link(word: str) -> str | None:
+    """The shared-album link in one pasted word, rebuilt cleanly."""
+    if ALBUM_URL_RE.match(word):
+        return word  # links that always passed are stored exactly as typed
+    m = _ALBUM_LINK_RE.search(word)
+    if m is None:
+        return None
+    if m["short"]:
+        return f"https://photos.app.goo.gl/{m['short']}"
+    return f"https://photos.google.com/share/{m['album']}?key={m['key']}"
+
+
 def _validate_album_urls(value: Any) -> tuple[list[str], str | None]:
     """Parse the album-links field: (links, error key or None)."""
-    urls = parse_album_urls(value if isinstance(value, (str, list, tuple)) else "")
-    if not urls or not all(ALBUM_URL_RE.match(url) for url in urls):
-        return urls, "invalid_album_url"
-    return urls, None
+    fields = [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else []
+    urls: list[str] = []
+    for field in fields:
+        if not isinstance(field, str):
+            continue
+        # Copied links can carry invisible characters, such as direction marks.
+        words = parse_album_urls("".join(c for c in field if unicodedata.category(c) != "Cf"))
+        if not words:
+            continue
+        links = [_album_link(word) for word in words]
+        # Words around a link are fine; a field with no link, or another link, is not.
+        if not any(links) or any("/" in word and not link for word, link in zip(words, links)):
+            return [], "invalid_album_url"
+        urls.extend(link for link in links if link)
+    urls = parse_album_urls(urls)
+    return urls, None if urls else "invalid_album_url"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -198,20 +241,22 @@ def _redact_token(token: str | None) -> str:
 
 async def _fetch_immich_choices(
     client: Any,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Return id -> name maps of the albums and named people a key can see.
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Return id -> name maps of the albums, named people and named pets.
 
     A key with limited permissions can read the server but not albums or
-    people; keep going with whatever it can see.
+    people; keep going with whatever it can see. Only Noodle Gallery has pets.
     """
-    albums: list[dict[str, Any]] = []
-    people: list[dict[str, Any]] = []
+    from . import immich as immich_api
+
+    found: dict[str, list[dict[str, Any]]] = {"albums": [], "people": [], "pets": []}
     for label, call in (
         ("albums", client.async_list_albums),
         ("people", client.async_list_people),
+        ("pets", client.async_list_pets),
     ):
         try:
-            result = await call()
+            found[label] = await call()
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning(
                 "Immich %s listing failed for %s: %s",
@@ -219,20 +264,19 @@ async def _fetch_immich_choices(
                 client.base_url,
                 _describe_error(err),
             )
-        else:
-            if label == "albums":
-                albums = result
-            else:
-                people = result
     album_map = {
-        a["id"]: (a.get("albumName") or a["id"]) for a in albums if a.get("id")
+        a["id"]: (a.get("albumName") or a["id"])
+        for a in found["albums"]
+        if a.get("id")
     }
-    people_map = {
-        p["id"]: p["name"]
-        for p in people
-        if p.get("id") and (p.get("name") or "").strip()
-    }
-    return album_map, people_map
+    people_map: dict[str, str] = {}
+    pets_map: dict[str, str] = {}
+    # Older Noodle Gallery versions list pets among the people.
+    for p in found["people"] + found["pets"]:
+        if p.get("id") and (p.get("name") or "").strip():
+            target = pets_map if immich_api.is_pet(p) else people_map
+            target[p["id"]] = p["name"]
+    return album_map, people_map, pets_map
 
 
 def _immich_validation_error(err: BaseException) -> str:
@@ -246,9 +290,10 @@ def _immich_validation_error(err: BaseException) -> str:
 def _immich_select_schema(
     albums: dict[str, str],
     people: dict[str, str],
+    pets: dict[str, str],
     defaults: dict[str, Any] | None = None,
 ) -> vol.Schema:
-    """Build the albums/people/favorites picker, optionally pre-filled."""
+    """Build the albums/people/pets/favorites picker, optionally pre-filled."""
     defaults = defaults or {}
 
     def _default(key: str, fallback: Any = vol.UNDEFINED) -> Any:
@@ -271,6 +316,7 @@ def _immich_select_schema(
                     multiple=True,
                     mode=selector.SelectSelectorMode.DROPDOWN,
                     custom_value=False,
+                    translation_key="albums",
                 )
             )
         )
@@ -288,6 +334,25 @@ def _immich_select_schema(
                     multiple=True,
                     mode=selector.SelectSelectorMode.DROPDOWN,
                     custom_value=False,
+                    translation_key="people",
+                )
+            )
+        )
+    if pets:
+        pet_options = [
+            selector.SelectOptionDict(value=_ALL_PETS, label="Select all pets")
+        ] + [
+            selector.SelectOptionDict(value=pid, label=name)
+            for pid, name in pets.items()
+        ]
+        fields[vol.Optional("pets", default=_default("pets"))] = (
+            selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=pet_options,
+                    multiple=True,
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                    custom_value=False,
+                    translation_key="pets",
                 )
             )
         )
@@ -310,7 +375,7 @@ def _immich_select_schema(
             CONF_IMMICH_IMAGE_SIZE,
             default=_default(CONF_IMMICH_IMAGE_SIZE, DEFAULT_IMMICH_IMAGE_SIZE),
         )
-    ] = vol.In(IMMICH_IMAGE_SIZE_OPTIONS)
+    ] = _choice("immich_image_size", IMMICH_IMAGE_SIZE_OPTIONS)
     fields[
         vol.Optional(
             CONF_IMMICH_INCLUDE_VIDEOS,
@@ -330,6 +395,7 @@ def _parse_immich_select(
     user_input: dict[str, Any],
     albums: dict[str, str],
     people: dict[str, str],
+    pets: dict[str, str],
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Turn picker input into entry data fields; return ``(fields, errors)``."""
     errors: dict[str, str] = {}
@@ -350,6 +416,12 @@ def _parse_immich_select(
     else:
         chosen_people = [p for p in chosen_people if p in people]
 
+    chosen_pets = [p for p in user_input.get("pets", []) if p]
+    if _ALL_PETS in chosen_pets:
+        chosen_pets = list(pets.keys())
+    else:
+        chosen_pets = [p for p in chosen_pets if p in pets]
+
     if raw_filter:
         try:
             parsed = json.loads(raw_filter)
@@ -360,7 +432,8 @@ def _parse_immich_select(
 
     selection = {
         "albums": chosen_albums,
-        "people": chosen_people,
+        # A pet is a person to the API, so search and cropping need no extra case.
+        "people": chosen_people + chosen_pets,
         "favorites": favorites,
     }
     fields = {
@@ -405,9 +478,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Immich flow state carried between steps.
         self._immich_url: str | None = None
         self._immich_key: str | None = None
-        # id -> name maps for the Albums and People multi-selects.
+        # id -> name maps for the Albums, People and Pets multi-selects.
         self._immich_albums: dict[str, str] = {}
         self._immich_people: dict[str, str] = {}
+        self._immich_pets: dict[str, str] = {}
         # PhotoPrism flow state carried between steps.
         self._pp_url: str | None = None
         self._pp_auth_method: str | None = None
@@ -494,18 +568,21 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_PROVIDER, default=PROVIDER_GOOGLE_SHARED): vol.In({
-                    PROVIDER_GOOGLE_SHARED: "Google Photos",
-                    PROVIDER_LOCAL_FOLDER: "Local Folder",
-                    PROVIDER_IMMICH: "Immich (direct API, full metadata)",
-                    PROVIDER_PHOTOPRISM: "PhotoPrism (direct API, full metadata)",
-                    PROVIDER_ICLOUD: "iCloud Shared Album",
-                    PROVIDER_SYNOLOGY: "Synology Photos (direct API, full metadata)",
-                    PROVIDER_NEXTCLOUD: "Nextcloud (WebDAV folder or public album link)",
-                    PROVIDER_ENTE: "Ente Photos (public album link)",
-                    PROVIDER_UGREEN: "UGREEN NAS (UGOS Photos, experimental)",
-                    PROVIDER_MEDIA_SOURCE: "Media Source (any source, no metadata)",
-                })
+                vol.Required(CONF_PROVIDER, default=PROVIDER_GOOGLE_SHARED): _choice(
+                    "provider",
+                    [
+                        PROVIDER_GOOGLE_SHARED,
+                        PROVIDER_LOCAL_FOLDER,
+                        PROVIDER_IMMICH,
+                        PROVIDER_PHOTOPRISM,
+                        PROVIDER_ICLOUD,
+                        PROVIDER_SYNOLOGY,
+                        PROVIDER_NEXTCLOUD,
+                        PROVIDER_ENTE,
+                        PROVIDER_UGREEN,
+                        PROVIDER_MEDIA_SOURCE,
+                    ],
+                )
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema)
@@ -635,6 +712,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 (
                     self._immich_albums,
                     self._immich_people,
+                    self._immich_pets,
                 ) = await _fetch_immich_choices(client)
                 return await self.async_step_immich_select()
 
@@ -661,7 +739,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             fields, errors = _parse_immich_select(
-                user_input, self._immich_albums, self._immich_people
+                user_input, self._immich_albums, self._immich_people, self._immich_pets
             )
             if not errors:
                 name = fields[CONF_ALBUM_NAME]
@@ -685,7 +763,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="immich_select",
             data_schema=_immich_select_schema(
-                self._immich_albums, self._immich_people
+                self._immich_albums, self._immich_people, self._immich_pets
             ),
             errors=errors,
         )
@@ -754,11 +832,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(
                     CONF_PHOTOPRISM_AUTH_METHOD,
                     default=PHOTOPRISM_AUTH_APP_PASSWORD,
-                ): vol.In(
-                    {
-                        PHOTOPRISM_AUTH_APP_PASSWORD: "App password (recommended)",
-                        PHOTOPRISM_AUTH_USER_PASSWORD: "Username + password",
-                    }
+                ): _choice(
+                    "photoprism_auth_method",
+                    [PHOTOPRISM_AUTH_APP_PASSWORD, PHOTOPRISM_AUTH_USER_PASSWORD],
                 ),
                 vol.Optional(CONF_PHOTOPRISM_TOKEN): selector.TextSelector(
                     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
@@ -849,6 +925,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     multiple=True,
                     mode=selector.SelectSelectorMode.DROPDOWN,
                     custom_value=False,
+                    translation_key="albums",
                 )
             )
         if self._pp_people:
@@ -864,6 +941,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     multiple=True,
                     mode=selector.SelectSelectorMode.DROPDOWN,
                     custom_value=False,
+                    translation_key="people",
                 )
             )
         fields[vol.Optional("favorites", default=False)] = selector.BooleanSelector()
@@ -872,12 +950,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(
                 CONF_PHOTOPRISM_IMAGE_SIZE, default=DEFAULT_PHOTOPRISM_IMAGE_SIZE
             )
-        ] = vol.In(
-            {
-                PHOTOPRISM_IMAGE_PREVIEW: "Preview (1280px)",
-                PHOTOPRISM_IMAGE_FULLSIZE: "Full size (1920px)",
-                PHOTOPRISM_IMAGE_ORIGINAL: "High detail (2560px)",
-            }
+        ] = _choice(
+            "photoprism_image_size",
+            [
+                PHOTOPRISM_IMAGE_PREVIEW,
+                PHOTOPRISM_IMAGE_FULLSIZE,
+                PHOTOPRISM_IMAGE_ORIGINAL,
+            ],
         )
         schema = vol.Schema(fields)
         return self.async_show_form(
@@ -938,11 +1017,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_ICLOUD_URL): str,
                 vol.Optional(
                     CONF_ICLOUD_IMAGE_SIZE, default=DEFAULT_ICLOUD_IMAGE_SIZE
-                ): vol.In(
-                    {
-                        ICLOUD_IMAGE_FULL: "Full size (best for slideshow)",
-                        ICLOUD_IMAGE_PREVIEW: "Preview (thumbnail, fastest)",
-                    }
+                ): _choice(
+                    "icloud_image_size", [ICLOUD_IMAGE_FULL, ICLOUD_IMAGE_PREVIEW]
                 ),
             }
         )
@@ -1062,11 +1138,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Required(
                     CONF_SYNOLOGY_SPACE, default=SYNOLOGY_SPACE_PERSONAL
-                ): vol.In(
-                    {
-                        SYNOLOGY_SPACE_PERSONAL: "Personal (My Photos and albums shared with you)",
-                        SYNOLOGY_SPACE_SHARED: "Shared Space (all of its photos)",
-                    }
+                ): _choice(
+                    "synology_space", [SYNOLOGY_SPACE_PERSONAL, SYNOLOGY_SPACE_SHARED]
                 ),
                 vol.Optional("otp_code"): str,
             }
@@ -1178,12 +1251,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Optional(
                 CONF_SYNOLOGY_IMAGE_SIZE, default=DEFAULT_SYNOLOGY_IMAGE_SIZE
             )
-        ] = vol.In(
-            {
-                SYNOLOGY_IMAGE_LARGE: "Large (best for slideshow)",
-                SYNOLOGY_IMAGE_MEDIUM: "Medium",
-                SYNOLOGY_IMAGE_SMALL: "Small (thumbnail, fastest)",
-            }
+        ] = _choice(
+            "synology_image_size",
+            [SYNOLOGY_IMAGE_LARGE, SYNOLOGY_IMAGE_MEDIUM, SYNOLOGY_IMAGE_SMALL],
         )
         return self.async_show_form(
             step_id=(
@@ -1331,11 +1401,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(
                     CONF_NEXTCLOUD_AUTH_MODE, default=DEFAULT_NEXTCLOUD_AUTH_MODE
-                ): vol.In(
-                    {
-                        NEXTCLOUD_AUTH_MODE_FOLDER: "Authenticated WebDAV folder",
-                        NEXTCLOUD_AUTH_MODE_PUBLIC: "Public album link",
-                    }
+                ): _choice(
+                    "nextcloud_auth_mode",
+                    [NEXTCLOUD_AUTH_MODE_FOLDER, NEXTCLOUD_AUTH_MODE_PUBLIC],
                 ),
             }
         )
@@ -1408,11 +1476,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Optional(
                     CONF_NEXTCLOUD_IMAGE_SIZE, default=DEFAULT_NEXTCLOUD_IMAGE_SIZE
-                ): vol.In(
-                    {
-                        NEXTCLOUD_IMAGE_PREVIEW: "Preview (smoothest slideshow)",
-                        NEXTCLOUD_IMAGE_ORIGINAL: "Original (full quality, slower)",
-                    }
+                ): _choice(
+                    "nextcloud_image_size",
+                    [NEXTCLOUD_IMAGE_PREVIEW, NEXTCLOUD_IMAGE_ORIGINAL],
                 ),
             }
         )
@@ -1473,11 +1539,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_NEXTCLOUD_URL): str,
                 vol.Optional(
                     CONF_NEXTCLOUD_IMAGE_SIZE, default=DEFAULT_NEXTCLOUD_IMAGE_SIZE
-                ): vol.In(
-                    {
-                        NEXTCLOUD_IMAGE_PREVIEW: "Preview (smoothest slideshow)",
-                        NEXTCLOUD_IMAGE_ORIGINAL: "Original (full quality, slower)",
-                    }
+                ): _choice(
+                    "nextcloud_image_size",
+                    [NEXTCLOUD_IMAGE_PREVIEW, NEXTCLOUD_IMAGE_ORIGINAL],
                 ),
             }
         )
@@ -1543,11 +1607,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_ENTE_URL): str,
                 vol.Optional(
                     CONF_ENTE_IMAGE_SIZE, default=DEFAULT_ENTE_IMAGE_SIZE
-                ): vol.In(
-                    {
-                        ENTE_IMAGE_FULL: "Full quality (original file)",
-                        ENTE_IMAGE_PREVIEW: "Preview (faster, softer)",
-                    }
+                ): _choice(
+                    "ente_image_size", [ENTE_IMAGE_FULL, ENTE_IMAGE_PREVIEW]
                 ),
                 vol.Optional(CONF_ENTE_API_ORIGIN): str,
             }
@@ -1705,6 +1766,7 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
         super().__init__()
         self._albums: dict[str, str] = {}
         self._people: dict[str, str] = {}
+        self._pets: dict[str, str] = {}
         self._url: str | None = None
         self._key: str | None = None
 
@@ -1730,7 +1792,9 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
             )
         self._url = client.base_url
         self._key = data.get(CONF_IMMICH_API_KEY)
-        self._albums, self._people = await _fetch_immich_choices(client)
+        self._albums, self._people, self._pets = (
+            await _fetch_immich_choices(client)
+        )
         return await self.async_step_immich_select()
 
     async def async_step_connection(
@@ -1759,7 +1823,9 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
             else:
                 self._url = client.base_url
                 self._key = key
-                self._albums, self._people = await _fetch_immich_choices(client)
+                self._albums, self._people, self._pets = (
+                    await _fetch_immich_choices(client)
+                )
                 return await self.async_step_immich_select()
 
         schema = vol.Schema(
@@ -1784,12 +1850,14 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
         current = _immich_current_selection(entry.data)
         for album_id in current["albums"]:
             self._albums.setdefault(album_id, f"{album_id} (unavailable)")
-        for person_id in current["people"]:
+        current_pets = [p for p in current["people"] if p in self._pets]
+        current_people = [p for p in current["people"] if p not in self._pets]
+        for person_id in current_people:
             self._people.setdefault(person_id, f"{person_id} (unavailable)")
 
         if user_input is not None:
             fields, errors = _parse_immich_select(
-                user_input, self._albums, self._people
+                user_input, self._albums, self._people, self._pets
             )
             if not errors:
                 new_data = {
@@ -1842,7 +1910,8 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
         defaults = {
             CONF_ALBUM_NAME: entry.data.get(CONF_ALBUM_NAME) or entry.title,
             "albums": current["albums"],
-            "people": current["people"],
+            "people": current_people,
+            "pets": current_pets,
             "favorites": current["favorites"],
             CONF_IMMICH_IMAGE_SIZE: entry.data.get(
                 CONF_IMMICH_IMAGE_SIZE, DEFAULT_IMMICH_IMAGE_SIZE
@@ -1856,7 +1925,9 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
         }
         if entry.data.get(CONF_IMMICH_FILTER):
             defaults[CONF_IMMICH_FILTER] = entry.data[CONF_IMMICH_FILTER]
-        schema = _immich_select_schema(self._albums, self._people, defaults).extend({
+        schema = _immich_select_schema(
+            self._albums, self._people, self._pets, defaults
+        ).extend({
             vol.Required(CONF_REVERSE_GEOCODE, default=bool(entry.options.get(
                 CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE,
             ))): bool,

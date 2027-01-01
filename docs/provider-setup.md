@@ -35,7 +35,9 @@ integration first using the
 ## Google Photos
 
 1. Open a shared Google Photos album.
-2. Copy the shared link such as `https://photos.app.goo.gl/...`.
+2. Copy the shared link such as `https://photos.app.goo.gl/...`. The longer
+   `https://photos.google.com/share/...` link from your browser's address bar
+   works too.
 3. Add the integration.
 4. Paste the link.
 
@@ -123,8 +125,10 @@ Google Photos. No additional per-photo sensors are created.
 - Public shared albums only (link sharing must be enabled)
 - Up to 20,000 photos per album
 - Videos are skipped
+- Photos are downloaded at the size the slideshow shows them, set by **Max resolution** (up to 4K)
 - Internet connection required
-- Relies on Google's public web endpoints; if Google changes them, the integration falls back to a 300-photo limit until the scraper is updated
+- Home Assistant reads the album straight from Google. The shared link is not sent to any other service
+- Relies on Google's public web endpoints; if Google changes them, album refreshes fail until the integration is updated, and the slideshow keeps showing the cached list
 - The last successful album fetch is cached to disk; if a refresh fails or returns no photos, the slideshow keeps running with the cached list
 - At startup the slideshow begins with the cached list and loads the albums in the background, so large albums don't hold up Home Assistant's startup
 
@@ -152,6 +156,7 @@ Tick any mix of these and they are combined into one slideshow:
 |--------|--------------|
 | **Albums** | Photos from the albums you pick (searchable, with **Select all**) |
 | **People** | Photos of the people you pick (searchable, with **Select all**) |
+| **Pets** | Photos of the named pets you pick. Only shown for [Noodle Gallery](https://github.com/open-noodle/gallery) servers with recognized pets |
 | **Include favorites** | Everything you have favorited in Immich |
 
 Immich has no "OR" search, so the integration queries each album and each
